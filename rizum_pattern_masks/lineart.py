@@ -307,6 +307,9 @@ def raster(topo, field, faces, res, tile, layers, inner=None, block=8):
     f = field.eval(P, bt)
     rb = block * 0.75 * texel[bt] * charts.stretch[bt] * slope
     keep = np.isfinite(f) & (f - rb <= hi_all + 2 * texel[bt]) & (f + rb >= lo_all - 2 * texel[bt])
+    at_edge = any(l[0] <= 0 for l in layers)       # lines that start at the edge
+    if at_edge:
+        keep |= np.diff(field.near[0])[bt] > 0      # the other side of the edge
     bx, by, bt = bx[keep], by[keep], bt[keep]
     if not len(bt):
         return imgs
@@ -333,6 +336,47 @@ def raster(topo, field, faces, res, tile, layers, inner=None, block=8):
             continue
         f = field.eval(P, pt)
         tau = np.maximum(texel[pt], 1e-12)
+        # A line that starts at an edge inside the mesh covers the pixels on
+        # both sides of it, each by its share (a box filter one pixel wide,
+        # square to the edge): a line thinner than a pixel then does not come
+        # and go as the edge passes pixel centres.
+        low = None
+        if at_edge:
+            s, seg = contour.edge_distance(field, P, pt)
+            on = np.flatnonzero(seg >= 0)
+            by_edge = np.zeros(len(pt), bool)
+            if len(on):
+                segs = field.segs
+                k = seg[on]
+                # how far one pixel goes across the edge in 3D, on the line's
+                # side (where the UVs are stretched it is not the mean texel
+                # size); both sides use it, so their shares add up
+                line_t = np.where(segs.tri[k] >= 0, segs.tri[k], pt[on])
+                w = _across(topo, segs, line_t, k, res, tau[on])
+                # the distance in pixels square to the edge where it is an edge
+                # of this triangle in UV, else in 3D
+                s_px = s[on] / w
+                cor = topo.tri[pt[on]]
+                ja, jb = cor == segs.ia[k][:, None], cor == segs.ib[k][:, None]
+                both = ja.any(1) & jb.any(1)
+                if both.any():
+                    U = (topo.uv[pt[on]] - tile) * res - 0.5
+                    i = np.arange(len(on))
+                    Ua, Ub = U[i, ja.argmax(1)], U[i, jb.argmax(1)]
+                    e = Ub - Ua
+                    L = np.maximum(np.linalg.norm(e, axis=1), 1e-12)
+                    q = np.stack([px[on], py[on]], 1) - Ua
+                    d_uv = np.abs(e[:, 0] * q[:, 1] - e[:, 1] * q[:, 0]) / L
+                    s_px = np.where(both, np.sign(s[on]) * d_uv, s_px)
+                near_edge = np.abs(s_px) < 1.5
+                by_edge[on] = near_edge
+                tau = tau.copy()
+                f = f.copy()
+                tau[on[near_edge]] = w[near_edge]
+                f[on[near_edge]] = s_px[near_edge] * w[near_edge]
+            # signed: negative across the edge, where only the share of the
+            # pixel on the line's side is covered
+            low = np.where(by_edge, np.clip(0.5 - f / tau, 0.0, 1.0), 0.0)
         for img, (off, wid, _, _), sdf in zip(imgs, layers, sdfs):
             if sdf is None:
                 inner = np.clip((off + wid - f) / tau + 0.5, 0.0, 1.0)
@@ -350,9 +394,40 @@ def raster(topo, field, faces, res, tile, layers, inner=None, block=8):
             # does not leave the edge (no lower bound).
             if off > 0:
                 inner *= np.clip((f - off) / tau + 0.5, 0.0, 1.0)
+            if off <= 0 and low is not None:
+                inner = np.maximum(inner - low, 0.0)
             inner = np.where(np.isfinite(f), inner, 0.0).astype(np.float32)
             np.maximum.at(img, (py, px), inner)
     return imgs
+
+
+def _across(topo, segs, T, k, res, tau):
+    """How far a one-pixel step square to segment k (in UV) on triangle T goes
+    across the segment in 3D. ``tau`` where the triangle has no UV area."""
+    V = topo.V[T]
+    E = np.stack([V[:, 1] - V[:, 0], V[:, 2] - V[:, 0]], 2)                # (n,3,2)
+    U = topo.uv[T] * res
+    Uu = np.stack([U[:, 1] - U[:, 0], U[:, 2] - U[:, 0]], 2)                # (n,2,2)
+    det = Uu[:, 0, 0] * Uu[:, 1, 1] - Uu[:, 0, 1] * Uu[:, 1, 0]
+    ok = np.abs(det) > 1e-12
+    det = np.where(ok, det, 1.0)
+    inv = np.stack([np.stack([Uu[:, 1, 1], -Uu[:, 0, 1]], 1),
+                    np.stack([-Uu[:, 1, 0], Uu[:, 0, 0]], 1)], 1) / det[:, None, None]
+    J = np.einsum("nij,njk->nik", E, inv)                   # 3D step per pixel step
+    u = segs.AB[k] / np.sqrt(segs.L2[k])[:, None]
+    # the segment's direction in pixels, and the step square to it
+    G = np.einsum("nji,njk->nik", J, J)
+    Gd = G[:, 0, 0] * G[:, 1, 1] - G[:, 0, 1] * G[:, 1, 0]
+    ok &= np.abs(Gd) > 1e-30
+    Gd = np.where(ok, Gd, 1.0)
+    Ju = np.einsum("nji,nj->ni", J, u)
+    d = np.stack([G[:, 1, 1] * Ju[:, 0] - G[:, 0, 1] * Ju[:, 1],
+                  G[:, 0, 0] * Ju[:, 1] - G[:, 1, 0] * Ju[:, 0]], 1) / Gd[:, None]
+    m = np.stack([-d[:, 1], d[:, 0]], 1)
+    m /= np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-30)
+    step = np.einsum("nij,nj->ni", J, m)
+    w = np.linalg.norm(step - np.einsum("ni,ni->n", step, u)[:, None] * u, axis=1)
+    return np.where(ok & (w > 0), w, tau)
 
 
 def _open_uv_edges(topo):

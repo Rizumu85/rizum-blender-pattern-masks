@@ -817,13 +817,72 @@ def charts_for(topo):
 def distance_field(topo, chains, flip, corner_ids, corner_depth, reach):
     """The distance to the hem along the fabric, minus the extra inset at
     corners, for points up to ``reach`` from it. Returns (field, faces): call
-    field.eval(X, T); faces are the triangles where it is defined."""
+    field.eval(X, T); faces are the triangles where it is defined and those
+    with a corner on an edge of the hem inside the mesh (field.near, for
+    edge_distance: a line along such an edge covers a little of the other
+    side too)."""
     charts = charts_for(topo)
     segs = _Segments(topo, chains, reach, flip, corner_ids, corner_depth, charts)
     if len(segs.A) == 0:
         return None, np.zeros(0, np.int64)
     rows = _visible(topo, segs, reach + corner_depth, charts)
-    return _Field(segs, rows, 0.0, len(topo.tri), charts), np.unique(rows["f"])
+    field = _Field(segs, rows, 0.0, len(topo.tri), charts)
+    field.near = _near_inner(topo, segs)
+    near = np.flatnonzero(np.diff(field.near[0]))
+    return field, np.union1d(rows["f"], near)
+
+
+def _near_inner(topo, segs):
+    """Per triangle (offsets, flat segment indices): the segments inside the
+    mesh (fabric on both sides) that start or end at one of its corners."""
+    nF, nS = len(topo.tri), len(segs.A)
+    inner = np.flatnonzero(segs.inner)
+    if not len(inner):
+        return np.zeros(nF + 1, np.int64), np.zeros(0, np.int64)
+    v = np.r_[segs.ia[inner], segs.ib[inner]]
+    sg = np.r_[inner, inner]
+    o = np.argsort(v, kind="stable")
+    v, sg = v[o], sg[o]
+    tv = topo.tri.reshape(-1)
+    lo = np.searchsorted(v, tv, "left")
+    n = np.searchsorted(v, tv, "right") - lo
+    sel = np.flatnonzero(n)
+    c = n[sel]
+    t = np.repeat(sel // 3, c)
+    first = np.repeat(np.cumsum(c) - c, c)
+    idx = np.repeat(lo[sel], c) + np.arange(int(c.sum())) - first
+    pair = np.unique(t * nS + sg[idx])
+    t, k = pair // nS, pair % nS
+    off = np.zeros(nF + 1, np.int64)
+    np.add.at(off, t + 1, 1)
+    return np.cumsum(off), k
+
+
+def edge_distance(field, P, T):
+    """Signed 3D distance from points P on triangles T to the nearest segment
+    of the hem inside the mesh at a corner of their triangle (positive on the
+    line's side, inf where none), and that segment (-1 where none)."""
+    off, flat = field.near
+    segs = field.segs
+    cnt = off[T + 1] - off[T]
+    d = np.full(len(T), np.inf)
+    seg = np.full(len(T), -1, np.int64)
+    sel = np.flatnonzero(cnt)
+    if len(sel):
+        c = cnt[sel]
+        pp = np.repeat(sel, c)
+        first = np.repeat(np.cumsum(c) - c, c)
+        k = flat[np.repeat(off[T[sel]], c) + np.arange(int(c.sum())) - first]
+        A, AB = segs.A[k], segs.AB[k]
+        t = np.clip(((P[pp] - A) * AB).sum(1) / segs.L2[k], 0.0, 1.0)
+        r = P[pp] - A - t[:, None] * AB
+        dist = np.sqrt((r * r).sum(1))
+        order = np.lexsort((dist, pp))              # per point, the nearest first
+        pp, dist, k, r = pp[order], dist[order], k[order], r[order]
+        one = np.r_[True, pp[1:] != pp[:-1]]
+        side = np.where((r[one] * segs.Ws[k[one]]).sum(1) < 0, -1.0, 1.0)
+        d[pp[one]], seg[pp[one]] = side * dist[one], k[one]
+    return d, seg
 
 
 def inset_lines(topo, chains, inset, flip, corner_ids, corner_depth, h):
