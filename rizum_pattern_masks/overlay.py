@@ -8,6 +8,11 @@
   layer it refers to, red,
 * the vertices marked as corners as yellow dots.
 
+In Edit Mode the selected edges and corners are left out: Blender's own
+selection highlight shows there, as it does on seams. The marks lie on the
+surface and are drawn a little toward the eye, along the line of sight, so
+they stay exactly over their edges from any angle.
+
 Drawing only; nothing is stored in the file or baked."""
 
 import time
@@ -17,6 +22,7 @@ import bmesh
 import numpy as np
 import gpu
 from gpu_extras.batch import batch_for_shader
+from mathutils import Matrix
 
 from . import core, preview
 
@@ -26,7 +32,8 @@ PURPLE = (0.72, 0.25, 1.0, 0.45)     # quiet, so Blender's own selection stays v
 GREEN = (0.3, 1.0, 0.35, 0.55)    # not cyan: Blender draws sharp edges in cyan
 RED = (1.0, 0.25, 0.2, 0.75)      # edges the selected layer takes out
 DIM = 0.18                        # alpha of the layers not selected in the list
-LIFT = 0.0004            # metres off the surface, so the marks are not hidden by it
+PULL = 0.004             # toward the eye, as a part of the view's height there,
+LIFT = 0.0004            # but at most this many metres: not hidden by the surface
 EDIT_REFRESH = 0.25      # seconds: in Edit Mode the marked edges are followed at most this often
 
 _cache = {}              # object name -> dict of point/line coordinates
@@ -77,8 +84,7 @@ class _Stale(Exception):
 
 
 def _marks(ob, uv=False):
-    """Shown layers' edges and the marked corners, in world space (lifted
-    along the normal) and, in Edit Mode when ``uv`` is asked for (the UV
+    """Shown layers' edges and the marked corners, in world space and, in Edit Mode when ``uv`` is asked for (the UV
     editor), in UV space.
 
     Read again when the add-on changes the marks (invalidate) and when the
@@ -118,6 +124,11 @@ def _marks(ob, uv=False):
             out = _placed(ob, bm, picked, None)
         out.update(key=key, at=now, picked=picked, counts=counts, bm=bm)
         _cache[ob.name_full] = out
+    try:
+        _hide_selected(out)
+    except ReferenceError:              # an edge went since the last look
+        invalidate(ob)
+        return _marks(ob, uv)
     if uv and now - out.get("uv_at", -EDIT_REFRESH) >= EDIT_REFRESH:
         try:
             _place_uv(ob, out, now)
@@ -160,9 +171,9 @@ def _pick(ob, bm):
 
 
 def _placed(ob, bm, picked, hit):
-    """Where the picked edges and corners of an Edit Mode mesh are now;
-    ``hit`` itself when nothing moved since it was made from the same pick
-    (the batches made for it stay). Raises when a kept edge is gone
+    """Where the picked vertices of an Edit Mode mesh are now; ``hit``
+    itself when nothing moved since it was made from the same pick (the
+    batches made for it stay). Raises when a kept edge is gone
     (ReferenceError) or no longer marked (_Stale)."""
     for _col, edges, _idx, name, sign in picked["layers"]:
         path = bm.edges.layers.int.get(name)
@@ -170,19 +181,35 @@ def _placed(ob, bm, picked, hit):
             raise _Stale
     verts = picked["verts"]
     co = np.array([v.co[:] for v in verts], np.float64).reshape(-1, 3)
-    normal = np.array([v.normal[:] for v in verts], np.float64).reshape(-1, 3)
-    if hit is not None and hit["picked"] is picked and np.array_equal(co, hit["co"]) \
-            and np.array_equal(normal, hit["normal"]):
+    if hit is not None and hit["picked"] is picked and np.array_equal(co, hit["co"]):
         return hit
-    mw = ob.matrix_world
-    M = np.array(mw, np.float64)
-    n = normal @ np.array(mw.to_3x3().inverted_safe().transposed(), np.float64).T
-    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-30)
-    P = (co @ M[:3, :3].T + M[:3, 3] + n * LIFT).astype(np.float32)
-    return {"co": co, "normal": normal,
-            "edges": [(P[layer[2]], layer[0]) for layer in picked["layers"]],
-            "edges_uv": [([], layer[0]) for layer in picked["layers"]],
-            "dots": P[picked["corners"]], "dots_uv": []}
+    M = np.array(ob.matrix_world, np.float64)
+    P = (co @ M[:3, :3].T + M[:3, 3]).astype(np.float32)
+    return {"co": co, "P": P,
+            "edges_uv": [([], layer[0]) for layer in picked["layers"]], "dots_uv": []}
+
+
+def _hide_selected(m):
+    """The edges and corners of an Edit Mode entry, without the selected
+    ones; made again when the selection changes (read on every draw: only the
+    marked elements are looked at)."""
+    picked = m["picked"]
+    layers = picked["layers"]
+    sel = np.fromiter((e.select for layer in layers for e in layer[1]), bool)
+    verts = picked["verts"]
+    vsel = np.fromiter((verts[i].select for i in picked["corners"].tolist()), bool)
+    key = (sel.tobytes(), vsel.tobytes())
+    if m.get("sel") == key:
+        return
+    P = m["P"]
+    edges, at = [], 0
+    for col, es, idx, _name, _sign in layers:
+        keep = ~sel[at:at + len(es)]
+        at += len(es)
+        edges.append((P[idx.reshape(-1, 2)[keep].ravel()], col))
+    m.update(sel=key, edges=edges, dots=P[picked["corners"][~vsel]])
+    m.pop("_b_edges", None)             # their batches are made again
+    m.pop("_b_dots", None)
 
 
 def _place_uv(ob, m, now):
@@ -212,22 +239,16 @@ def _place_uv(ob, m, now):
 
 
 def _read_object(ob, key):
-    """The marks of a mesh in Object Mode: every vertex lifted at once. (The
+    """The marks of a mesh in Object Mode: every vertex placed at once. (The
     UV editor shows marks in Edit Mode only.)"""
     me = ob.data
-    mw = ob.matrix_world
-    nmat = mw.to_3x3().inverted_safe().transposed()
     out = {"dots": [], "dots_uv": [], "edges": [], "edges_uv": [], "key": key,
            "at": time.monotonic()}
     nv = len(me.vertices)
     co = np.empty(nv * 3, np.float32)
-    no = np.empty(nv * 3, np.float32)
     me.vertices.foreach_get("co", co)
-    me.vertices.foreach_get("normal", no)
-    M, Nm = np.array(mw, np.float64), np.array(nmat, np.float64)
-    n = no.reshape(-1, 3) @ Nm.T
-    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-30)
-    P = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3] + n * LIFT
+    M = np.array(ob.matrix_world, np.float64)
+    P = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
     on_path = np.zeros(nv, bool)
     for name, col, sign in _shown(ob):
         pairs = core.read_path_edges(me, name, sign)
@@ -299,18 +320,35 @@ def _marks_on(context):
     return getattr(context.scene, "stitch_gen_marks", True)
 
 
+def _toward_eye(rv3d):
+    """The view matrix with everything brought toward the eye: in view space
+    scaled about the eye (perspective) or moved toward it (orthographic), so
+    each point stays where it is on screen."""
+    win = rv3d.window_matrix
+    part = PULL * 2.0 / max(abs(win[1][1]), 1e-30)      # view height per depth (or in all)
+    if win[3][3] == 0.0:
+        k = min(part, LIFT / max(rv3d.view_distance, 1e-9))
+        pull = Matrix.Diagonal((1.0 - k, 1.0 - k, 1.0 - k, 1.0))
+    else:
+        pull = Matrix.Translation((0.0, 0.0, min(part, LIFT)))
+    return pull @ rv3d.view_matrix
+
+
 def _draw_3d():
     if not _marks_on(bpy.context):
         return
     obs = _objects(bpy.context)
-    if not obs:
+    rv3d = bpy.context.region_data
+    if not obs or rv3d is None:
         return
     gpu.state.depth_test_set('LESS_EQUAL')
     gpu.state.blend_set('ALPHA')
-    for ob in obs:
-        m = _marks(ob)
-        _lines(_batches(m, "edges"), 2.0)
-        _dots(_batches(m, "dots"), 6.0)
+    with gpu.matrix.push_pop():
+        gpu.matrix.load_matrix(_toward_eye(rv3d))
+        for ob in obs:
+            m = _marks(ob)
+            _lines(_batches(m, "edges"), 2.0)
+            _dots(_batches(m, "dots"), 6.0)
     gpu.state.depth_test_set('NONE')
     gpu.state.blend_set('NONE')
     gpu.state.point_size_set(1.0)

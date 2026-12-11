@@ -63,6 +63,7 @@ check("Object Mode reads the marks without Edit Mode's look", in_object > 0 and 
       in_object, looks)
 
 bpy.ops.object.mode_set(mode='EDIT')
+bpy.ops.mesh.select_all(action='DESELECT')
 m = overlay._marks(ob)
 check("entering Edit Mode: one look, the same marks", len(looks) == 1 and points(m) == in_object,
       len(looks), points(m))
@@ -96,7 +97,7 @@ later()
 check("and kept for the next reads", any(pts for pts, _c in overlay._marks(ob)["edges_uv"]))
 check("the 3D view alone does no UV work", len(uv_work) == n_uv == 1, len(uv_work))
 
-# flipped normals: the marks are lifted to the new outside, without a look
+# the marks lie on the surface: flipped normals do not move them
 bm = bmesh.from_edit_mesh(ob.data)
 before = np.array(overlay._marks(ob)["edges"][0][0])
 bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
@@ -104,9 +105,52 @@ bm.normal_update()
 bmesh.update_edit_mesh(ob.data, loop_triangles=False, destructive=False)
 later()
 flipped = np.array(overlay._marks(ob)["edges"][0][0])
-far = float(np.abs(flipped - before).max())
-check("flipped normals move the lift, without a look",
-      len(looks) == 1 and 1.5 * overlay.LIFT < far < 2.5 * overlay.LIFT, len(looks), far)
+check("flipped normals leave the marks where they are, without a look",
+      len(looks) == 1 and np.array_equal(flipped, before), len(looks))
+mw = np.array(ob.matrix_world)
+on_edges = np.array([mw[:3, :3] @ np.array(v.co) + mw[:3, 3]
+                     for e in bm.edges if e[elay] for v in e.verts])
+gap = max(float(np.linalg.norm(on_edges - p, axis=1).min()) for p in flipped)
+check("the marks are on their edges' vertices", gap < 1e-6, gap)
+
+# selected edges and corners are left out at once (Blender's highlight shows
+# there), and come back when deselected; no look, no wait for EDIT_REFRESH
+bm = bmesh.from_edit_mesh(ob.data)
+elay = bm.edges.layers.int[layer.edge_attr]
+picked = next(e for e in bm.edges if e[elay])
+picked.select_set(True)
+m = overlay._marks(ob)
+check("a selected marked edge is left out at once", points(m) == in_object - 2
+      and len(looks) == 1, points(m), len(looks))
+picked.select_set(False)
+for v in picked.verts:
+    v.select_set(False)
+m = overlay._marks(ob)
+check("and back when deselected", points(m) == in_object and len(looks) == 1, points(m))
+
+# drawn toward the eye along the line of sight: each point stays on screen
+from mathutils import Matrix, Vector  # noqa: E402
+
+
+class _View:
+    def __init__(self, win):
+        self.window_matrix = win
+        self.view_matrix = Matrix.Rotation(0.7, 4, 'X') @ Matrix.Translation((0.1, -0.2, -3.0))
+        self.view_distance = 3.0
+
+
+persp = Matrix(((2.0, 0, 0, 0), (0, 2.0, 0, 0), (0, 0, -1.0002, -0.02), (0, 0, -1.0, 0)))
+ortho = Matrix(((0.5, 0, 0, 0), (0, 0.5, 0, 0), (0, 0, -0.001, 0), (0, 0, 0, 1.0)))
+for name, win in (("perspective", persp), ("orthographic", ortho)):
+    rv = _View(win)
+    p = Vector((0.3, 0.2, 0.1, 1.0))
+    a = win @ rv.view_matrix @ p
+    b = win @ overlay._toward_eye(rv) @ p
+    va, vb = rv.view_matrix @ p, overlay._toward_eye(rv) @ p
+    pulled = (vb.xyz - va.xyz).length
+    check(f"{name}: toward the eye keeps the point on screen and pulls it about LIFT at most",
+          abs(a.x / a.w - b.x / b.w) < 1e-6 and abs(a.y / a.w - b.y / b.w) < 1e-6
+          and 0 < pulled <= overlay.LIFT * 1.2 and vb.z > va.z, pulled)
 
 # an edge unmarked by something else (the numbers of elements stay): noticed
 bm = bmesh.from_edit_mesh(ob.data)

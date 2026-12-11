@@ -247,7 +247,7 @@ class _Segments:
 
     def __init__(self, topo, chains, inset, flip, corner_ids=frozenset(), depth=0.0,
                  charts=None):
-        A, B, W, tri, s_end, e_end, EA, EB, IA, IB = ([] for _ in range(10))
+        A, B, W, tri, s_end, e_end, EA, EB, IA, IB, INNER = ([] for _ in range(11))
         # corners: vertex position, walk face, walk direction, apex distance,
         # and for mitered ones the two inward normals and edge directions
         self.corners = []
@@ -329,6 +329,7 @@ class _Segments:
             B.append(pb)
             W.append(w)
             tri.append(et)
+            INNER.append(cnt > 1)
             s_end.append(se)
             e_end.append(ee)
             IA.append(a)
@@ -341,6 +342,7 @@ class _Segments:
         self.B = np.vstack(B) if B else np.zeros((0, 3))
         self.W = np.vstack(W) if W else np.zeros((0, 3))
         self.tri = cat(tri).astype(np.int64)
+        self.inner = cat(INNER).astype(bool)     # fabric on both sides
         self.start_end = cat(s_end).astype(bool)
         self.end_end = cat(e_end).astype(bool)
         self.ia, self.ib = cat(IA).astype(np.int64), cat(IB).astype(np.int64)
@@ -365,6 +367,14 @@ class _Segments:
                 if u >= 0 and {row[j], row[(j + 1) % 3]} == {int(self.ia[k]), int(self.ib[k])}:
                     self.tri[k] = u
                     break
+        # toward the face each segment starts from (W itself points off the
+        # fabric on a border with Flip Side on); only edges inside the mesh
+        # have fabric behind them
+        self.Ws = self.W.copy()
+        if len(self.tri):
+            mid = (self.A + self.B) * 0.5
+            toward = ((topo.centroid[np.maximum(self.tri, 0)] - mid) * self.W).sum(1)
+            self.Ws[(self.tri >= 0) & (toward < 0)] *= -1.0
         # each segment in the UV layout of its own face, the side its fabric is
         # on there (+1 left), and its island's real size per UV unit
         nS = len(self.tri)
@@ -541,7 +551,31 @@ def _visible(topo, segs, reach, charts):
     # a segment whose closest possible distance is beyond another segment's
     # farthest one never wins there.
     c = topo.centroid[f]
-    val = _pair_value(segs, rows, np.arange(len(f)), c, charts.uv(c, f) if uv else None)
+    cz = charts.uv(c, f) if uv else None
+    # Spreading can go round an open end of a chain and come back along its
+    # other side: a face behind an edge inside the mesh (fabric on both
+    # sides) does not use it. Round a bend the fabric is in front of at least
+    # one of the two edges, unless the bend turns back more than 270 degrees.
+    # (Behind a border there is no fabric, only points just off the UV
+    # island, where a line along the border still bakes.)
+    A, AB = segs.A[k], segs.AB[k]
+    t = np.clip(((c - A) * AB).sum(1) / segs.L2[k], 0.0, 1.0)
+    diff = c - A - t[:, None] * AB
+    behind = (diff * segs.Ws[k]).sum(1) < -0.05 * np.linalg.norm(diff, axis=1)
+    if uv:
+        ABz = rows["Bz"] - rows["Az"]
+        L2r = (ABz * ABz.conjugate()).real
+        laid = L2r > 1e-24          # measured where it is flat when it can be
+        Dz = cz - rows["Az"]
+        tz = np.clip((Dz * ABz.conjugate()).real / np.maximum(L2r, 1e-30), 0.0, 1.0)
+        side = (ABz.conjugate() * Dz).imag * segs.psi[k] * np.where(rows["par"], -1.0, 1.0)
+        behind = np.where(laid, side < -0.05 * np.sqrt(L2r) * np.abs(Dz - tz * ABz), behind)
+    keep = ~(behind & segs.inner[k])
+    rows = {name: v[keep] for name, v in rows.items()}
+    f, k, c = rows["f"], rows["k"], c[keep]
+    if not len(f):
+        return rows
+    val = _pair_value(segs, rows, np.arange(len(f)), c, cz[keep] if uv else None)
     boost = 1.0
     if uv and len(segs.fA):
         boost = max(1.0, float(np.max(np.r_[segs.fA, segs.fB]))
