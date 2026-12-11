@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,17 +76,76 @@ def blender(out, args, log, timeout=900):
     os.makedirs(os.path.join(cfg, "config"), exist_ok=True)
     env = dict(os.environ, BLENDER_USER_RESOURCES=cfg,
                BLENDER_USER_CONFIG=os.path.join(cfg, "config"))
+    window = "-b" not in args
+    if window:
+        # small and without focus until side_screen moves it off the main
+        # screen: Blender ignores window moves while it starts up (seconds)
+        args = ["--no-window-focus", "-p", "0", "0", "800", "450"] + args
     t = time.perf_counter()
     with open(log, "w", encoding="utf-8", errors="replace") as f:
+        # --python-exit-code: a script that fails to run ends Blender (a
+        # window would otherwise stay open until the time-out)
+        proc = subprocess.Popen([BLENDER, "--factory-startup", "--python-exit-code", "1"] + args,
+                                cwd=HERE, env=env, stdout=f, stderr=subprocess.STDOUT)
+        if window:
+            threading.Thread(target=side_screen, args=(proc,), daemon=True).start()
         try:
-            # --python-exit-code: a script that fails to run ends Blender (a
-            # window would otherwise stay open until the time-out)
-            code = subprocess.run([BLENDER, "--factory-startup", "--python-exit-code", "1"] + args,
-                                  cwd=HERE, env=env,
-                                  stdout=f, stderr=subprocess.STDOUT, timeout=timeout).returncode
+            code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
             code = "timeout"
     return code, time.perf_counter() - t
+
+
+def side_screen(proc):
+    """Move the test's Blender window to fill a screen other than the main one
+    once Blender answers (Windows only; Blender keeps windows from
+    --window-geometry on the main screen), so it does not cover the user's
+    work."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    rects = []
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+    MONITORENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                                         ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+
+    def each_monitor(h, _dc, _r, _l):
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        user32.GetMonitorInfoW(h, ctypes.byref(mi))
+        if not mi.dwFlags & 1:                      # MONITORINFOF_PRIMARY
+            w = mi.rcWork
+            rects.append((w.left, w.top, w.right - w.left, w.bottom - w.top))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(each_monitor), 0)
+    if not rects:
+        return
+    x, y, w, h = rects[0]
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    placed = set()
+
+    def each_window(hwnd, _l):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == proc.pid and user32.IsWindowVisible(hwnd) and hwnd not in placed:
+            # waits until Blender answers; SWP_NOZORDER | SWP_NOACTIVATE
+            user32.SetWindowPos(hwnd, None, x, y, w, h, 0x0004 | 0x0010)
+            placed.add(hwnd)
+        return True
+
+    cb = WNDENUMPROC(each_window)
+    while proc.poll() is None:
+        user32.EnumWindows(cb, 0)
+        time.sleep(0.05)
 
 
 def read(path):
