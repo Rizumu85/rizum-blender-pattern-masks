@@ -18,6 +18,16 @@ TMP = "__stitchgen_bake"
 FAINT = 0.05             # stitch coverage below this is bake noise, not stitch
 
 
+def _no_preview(idb):
+    """Give a temporary datablock a blank preview of its own, so Blender
+    starts no job to render one: the Properties editor asks for the icon of
+    the active object's material, and a preview job still running when the
+    datablock is removed reads freed memory and crashes Blender."""
+    p = idb.preview_ensure()
+    p.icon_size = p.image_size = (1, 1)
+    p.icon_pixels_float = p.image_pixels_float = (0.0,) * 4
+
+
 def own_layer_mask(rib, tile, res, pad_px=1.5):
     """Texels near the stitch line where it really is in UV. Where two layers of
     the mesh almost touch, the bake rays also hit the stitches from the other
@@ -357,6 +367,7 @@ class BakeSession:
         # the stitch shader baked white (the preview color lives in its emission)
         mat = self.material.copy()
         mat.name = TMP
+        _no_preview(mat)
         if mat.node_tree is not None:
             for n in mat.node_tree.nodes:
                 if n.type == 'EMISSION':
@@ -449,10 +460,12 @@ class BakeSession:
             uvl.data.foreach_set("uv", uv.ravel())
         me.materials.clear()
         mat = bpy.data.materials.new(TMP)
+        _no_preview(mat)
         self._tmp["mat"] = mat
         if hasattr(mat, "use_nodes") and not mat.use_nodes:
             mat.use_nodes = True
         img = bpy.data.images.new(TMP, res, res, alpha=False, float_buffer=True)
+        _no_preview(img)
         self._tmp["img"] = img
         img.colorspace_settings.name = "Non-Color"
         node = mat.node_tree.nodes.new("ShaderNodeTexImage")
