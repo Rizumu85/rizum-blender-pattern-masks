@@ -112,13 +112,24 @@ def _apply_preset(context, ob, kind, filepath):
     data = _preset_target(ob, kind)
     if data is None:
         return False
-    for name in _DEFAULT_PROPS[kind]:
-        # stitch presets name the object's settings, which stand for the layer's
-        data.property_unset(_STITCH_MAP[name] if kind == 'STITCH' else name)
+    names = _DEFAULT_PROPS[kind]
+    if kind == 'STITCH':
+        names = [_STITCH_MAP[name] for name in names]
+    saved = {n: getattr(data, n) for n in names if data.is_property_set(n)}
+    for name in names:
+        data.property_unset(name)
     if filepath:
-        # preset files act on the active object
-        with context.temp_override(active_object=ob, object=ob):
-            bpy.utils.execfile(filepath)
+        try:
+            with context.temp_override(active_object=ob, object=ob):
+                bpy.utils.execfile(filepath)
+        except Exception:
+            # A broken preset may already have set some of the values.
+            for name in names:
+                if name in saved:
+                    setattr(data, name, saved[name])
+                else:
+                    data.property_unset(name)
+            raise
     return True
 
 

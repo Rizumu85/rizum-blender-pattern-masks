@@ -256,7 +256,10 @@ class Field:
             # the circle through the marked edge (least squares)
             Amat = np.stack([x, y, np.ones_like(x)], 1)
             try:
-                D, E, Fc = np.linalg.lstsq(Amat, -(x * x + y * y), rcond=None)[0]
+                fit, _, rank, _ = np.linalg.lstsq(Amat, -(x * x + y * y), rcond=None)
+                if rank < 3:                 # a straight edge has no circle
+                    continue
+                D, E, Fc = fit
             except np.linalg.LinAlgError:
                 continue
             cx, cy = -D / 2.0, -E / 2.0
@@ -786,7 +789,8 @@ def fabric_coords(topo, chains):
         gt = -gt
     fld.gs, fld.gt, fld.A = gs, gt, A
     fld.r3, fld.d3, fld.n_f, fld.nbl = r, d, n, nbl
-    fld.isl_f = isl[faces]                               # for "unrolled"
+    # Unroll pins one vertex per island. Only the marked islands are here.
+    fld.isl_f = np.unique(isl[faces], return_inverse=True)[1]
     fld.uvr = topo.uv[faces] * charts.scale_f[faces][:, None, None]
     return out
 

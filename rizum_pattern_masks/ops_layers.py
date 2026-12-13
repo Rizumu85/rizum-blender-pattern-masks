@@ -175,6 +175,25 @@ class STITCHGEN_MT_add_layer(bpy.types.Menu):
         lay.operator("stitch_gen.grid_add", text="Grid", text_ctxt=i18n.CTX, icon=GRID_ICON)
 
 
+def _clear_targets(scene):
+    # Marks live on the mesh. Another scene may still have layers using them.
+    shared = {o.data for o in bpy.data.objects if o.type == 'MESH' and o.data.users > 1
+              and o.name not in scene.objects and o.stitch_gen.lines}
+    for ob in scene.objects:
+        if ob.type != 'MESH':
+            continue
+        me = ob.data
+        drop = me not in shared
+        if ob.stitch_gen.lines or (drop and _mark_names(me)):
+            yield ob, drop
+
+
+def _mark_names(me):
+    return [n for n, a in me.attributes.items() if a.data_type in {'INT', 'BOOLEAN'}
+            and ((a.domain == 'POINT' and n == core.CORNER_ATTR)
+                 or (a.domain == 'EDGE' and (n == core.PATH_ATTR or core.is_line_attr(n))))]
+
+
 class STITCHGEN_OT_clear_scene(bpy.types.Operator):
     """Remove all layers, with their marked edges and corners, from every object in the scene"""
     bl_idname = "stitch_gen.clear_scene"
@@ -183,7 +202,7 @@ class STITCHGEN_OT_clear_scene(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        if any(o.type == 'MESH' and _uses_addon(o) for o in context.scene.objects):
+        if any(_clear_targets(context.scene)):
             return True
         cls.poll_message_set(rpt("Nothing to clear"))
         return False
@@ -196,16 +215,17 @@ class STITCHGEN_OT_clear_scene(bpy.types.Operator):
             confirm_text=iface("Clear"))
 
     def execute(self, context):
-        obs = [o for o in context.scene.objects if o.type == 'MESH' and _uses_addon(o)]
+        obs = list(_clear_targets(context.scene))
         layers._MUTE = True
         try:
-            for ob in obs:
+            for ob, drop in obs:
                 s = ob.stitch_gen
                 s.lines.clear()
                 s.line_index = 0
                 s.status = ""
                 s.dash_count = 0
-                _drop_marks(ob)
+                if drop:
+                    _drop_marks(ob)
                 core.drop_cache(ob)
                 overlay.invalidate(ob)
                 preview.forget(ob)
@@ -219,21 +239,16 @@ def _drop_marks(ob):
     """Remove the add-on's edge and corner attributes from the mesh."""
     me = ob.data
 
-    def ours(n):
-        return n == core.PATH_ATTR or n == core.LINE_ATTR or n.startswith(core.LINE_ATTR + "_")
-
     if me.is_editmode:
         bm = bmesh.from_edit_mesh(me)
-        for n in [n for n in bm.edges.layers.int.keys() if ours(n)]:
+        for n in [n for n in bm.edges.layers.int.keys() if n == core.PATH_ATTR or core.is_line_attr(n)]:
             bm.edges.layers.int.remove(bm.edges.layers.int[n])
         lay = bm.verts.layers.int.get(core.CORNER_ATTR)
         if lay is not None:
             bm.verts.layers.int.remove(lay)
         bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
         return
-    for n in [n for n, a in me.attributes.items()
-              if (ours(n) and a.domain == 'EDGE')
-              or (n == core.CORNER_ATTR and a.domain == 'POINT')]:
+    for n in _mark_names(me):
         me.attributes.remove(me.attributes[n])
 
 
@@ -293,8 +308,10 @@ class STITCHGEN_OT_line_remove(bpy.types.Operator):
             if l.ref_attr == name:
                 l.ref_attr = ""
         s.line_index = max(min(i, len(s.lines) - 1), 0)
-        if not any(_layer_attr(l) == name for l in s.lines):   # its edges go with it
-            me = ob.data
+        me = ob.data
+        # Linked duplicates have their own layers but share the edge attributes.
+        if not any(o.data == me and _layer_by_attr(o.stitch_gen, name) is not None
+                   for o in bpy.data.objects):
             if me.is_editmode:
                 bm = bmesh.from_edit_mesh(me)
                 lay = bm.edges.layers.int.get(name)

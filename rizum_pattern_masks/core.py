@@ -44,10 +44,16 @@ def _normalize(v):
     return v / np.maximum(n, 1e-30)
 
 
+def is_line_attr(name):
+    return name == LINE_ATTR or (name.startswith(LINE_ATTR + "_")
+                                 and name[len(LINE_ATTR) + 1:].isdigit())
+
+
 def line_attr_names(me):
     """Edge attributes holding line art edges (one per layer)."""
     return sorted(n for n, a in me.attributes.items()
-                  if (n == LINE_ATTR or n.startswith(LINE_ATTR + "_")) and a.domain == 'EDGE')
+                  if is_line_attr(n) and a.domain == 'EDGE'
+                  and a.data_type in {'INT', 'BOOLEAN'})
 
 
 def read_path_edges(me, name=PATH_ATTR, sign=1):
@@ -56,7 +62,7 @@ def read_path_edges(me, name=PATH_ATTR, sign=1):
     of what it gets from the layer it refers to (value -1)."""
     attr = me.attributes.get(name)
     ne = len(me.edges)
-    if attr is None or attr.domain != 'EDGE' or ne == 0:
+    if attr is None or attr.domain != 'EDGE' or attr.data_type not in {'INT', 'BOOLEAN'} or ne == 0:
         return np.zeros((0, 2), np.int64)
     if attr.data_type == 'BOOLEAN':
         vals = np.zeros(ne, bool)
@@ -73,7 +79,7 @@ def read_corner_verts(me):
     """Vertex indices marked as sharp corners (CORNER_ATTR on points)."""
     attr = me.attributes.get(CORNER_ATTR)
     nv = len(me.vertices)
-    if attr is None or attr.domain != 'POINT' or nv == 0:
+    if attr is None or attr.domain != 'POINT' or attr.data_type not in {'INT', 'BOOLEAN'} or nv == 0:
         return np.zeros(0, np.int64)
     vals = np.zeros(nv, bool if attr.data_type == 'BOOLEAN' else np.int32)
     attr.data.foreach_get("value", vals)
@@ -258,8 +264,9 @@ class Topology:
         lo = np.searchsorted(self._ks, key, "left")
         hi = np.searchsorted(self._ks, key, "right")
         count = hi - lo
-        tri = np.where(count > 0, self._order[np.minimum(lo, len(self._order) - 1)] // 3, -1)
-        missing = tri < 0
+        missing = count == 0
+        tri = np.empty_like(lo)
+        tri[~missing] = self._order[lo[~missing]] // 3
         if missing.any():
             tri[missing] = self.vert_tri[a[missing]]
         return tri, count
@@ -276,8 +283,8 @@ class Topology:
         w = np.sort(w, axis=1)
         w = np.unique(w, axis=0)
         if len(w):
-            tri, _ = self.edge_info(w[:, 0], w[:, 1])
-            w = w[tri >= 0]          # loose edges / edges of degenerate faces only
+            _, count = self.edge_info(w[:, 0], w[:, 1])
+            w = w[count > 0]          # loose edges / edges of degenerate faces only
         return w
 
     def centroid_kd(self):
@@ -532,7 +539,11 @@ def resample_exact(topo, ids, closed, ds):
     n = max(8 if closed else 2, int(math.ceil(L / ds)))
     s_uni = np.arange(n) * (L / n) if closed else np.linspace(0.0, L, n + 1)
     s_ver = cum[:-1] if closed else cum
-    near = np.abs(s_uni[:, None] - s_ver[None, :]).min(1) < 0.3 * (L / n)
+    # Only the two vertices bracketing each sample can be closest.
+    j = np.searchsorted(s_ver, s_uni)
+    dist = np.minimum(np.abs(s_uni - s_ver[np.maximum(j - 1, 0)]),
+                      np.abs(s_uni - s_ver[np.minimum(j, len(s_ver) - 1)]))
+    near = dist < 0.3 * (L / n)
     s = np.concatenate([s_uni[~near], s_ver])
     is_v = np.concatenate([np.zeros((~near).sum(), bool), np.ones(len(s_ver), bool)])
     vid = np.concatenate([np.full((~near).sum(), -1), ids[:len(s_ver)]])

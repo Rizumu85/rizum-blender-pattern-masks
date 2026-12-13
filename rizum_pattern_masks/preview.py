@@ -39,9 +39,11 @@ _known = {}             # view layer -> (its number of objects, names)
 
 
 def uses(ob):
-    return ob.type == 'MESH' and (len(ob.stitch_gen.lines) > 0
-                                  or core.PATH_ATTR in ob.data.attributes
-                                  or bool(core.line_attr_names(ob.data)))
+    if ob.type != 'MESH':
+        return False
+    path = ob.data.attributes.get(core.PATH_ATTR)
+    return (len(ob.stitch_gen.lines) > 0 or bool(core.line_attr_names(ob.data))
+            or (path is not None and path.domain == 'EDGE' and path.data_type in {'INT', 'BOOLEAN'}))
 
 
 def note(ob):
@@ -62,6 +64,7 @@ def objects(context):
         hit = _known[vl.as_pointer()] = (len(objs), {o.name_full for o in objs if uses(o)})
         for name in [n for n in _store if n not in bpy.data.objects]:
             del _store[name]                # their objects are gone
+            core._cache.pop(name, None)
     return [objs[n] for n in hit[1] if n in objs]
 
 

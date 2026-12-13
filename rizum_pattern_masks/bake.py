@@ -55,7 +55,7 @@ def own_layer_mask(rib, tile, res, pad_px=1.5):
     Rm = int(np.ceil(R.max()))
     oy, ox = np.mgrid[-Rm:Rm + 1, -Rm:Rm + 1]
     ox, oy = ox.ravel(), oy.ravel()
-    step = 20000                      # samples per batch
+    step = max(1, 1_000_000 // len(ox))    # bound the number of pixels per batch
     for a in range(0, len(xy), step):
         c, rr = xy[a:a + step], R[a:a + step]
         cx = np.rint(c[:, 0]).astype(np.int64)[:, None] + ox[None]
@@ -343,13 +343,14 @@ class BakeSession:
 
         scene, vl = context.scene, context.view_layer
         self.state = {
+            "scene": scene, "view_layer": vl,
             "engine": scene.render.engine,
             "samples": scene.cycles.samples,
             "device": scene.cycles.device,
             "threads_mode": scene.render.threads_mode,
             "threads": scene.render.threads,
-            "active": vl.objects.active,
-            "selected": [o for o in vl.objects if o is not None and o.select_get()],
+            "active": vl.objects.active.session_uid if vl.objects.active else None,
+            "selected": {o.session_uid for o in vl.objects if o is not None and o.select_get()},
         }
         scene.render.engine = 'CYCLES'
         scene.cycles.samples = s.samples
@@ -387,29 +388,35 @@ class BakeSession:
         st = self.state
         if st is None:
             return
-        scene, vl = self.context.scene, self.context.view_layer
+        scene, vl = st["scene"], st["view_layer"]
         scene.render.engine = st["engine"]
         scene.cycles.samples = st["samples"]
         scene.cycles.device = st["device"]
         scene.render.threads_mode = st["threads_mode"]
         scene.render.threads = st["threads"]
         for ob in self.ribbons:
-            bpy.data.objects.remove(ob)
+            try:
+                bpy.data.objects.remove(ob)
+            except ReferenceError:       # deleted during the job
+                pass
         for me in self._meshes:
             bpy.data.meshes.remove(me)
         self.ribbons, self._meshes = [], []
         if self._mat is not None:
             bpy.data.materials.remove(self._mat)
             self._mat = None
+        # The user can delete or rename objects while the job runs.
+        active = None
         for o in vl.objects:
             if o is not None:            # removed objects linger until the view layer updates
-                o.select_set(False)
-        for o in st["selected"]:
-            if o.name in vl.objects:
-                o.select_set(True)
-        vl.objects.active = st["active"]
-        if self.mode_before != 'OBJECT' and st["active"] is not None:
-            bpy.ops.object.mode_set(mode=self.mode_before)
+                o.select_set(o.session_uid in st["selected"], view_layer=vl)
+                if o.session_uid == st["active"]:
+                    active = o
+        vl.objects.active = active
+        if self.mode_before != 'OBJECT' and active is not None:
+            with self.context.temp_override(scene=scene, view_layer=vl, active_object=active,
+                                            object=active):
+                bpy.ops.object.mode_set(mode=self.mode_before)
         self.state = None
 
     # -- one texture set ------------------------------------------------------
@@ -447,9 +454,10 @@ class BakeSession:
             f.smooth = False     # rays along each face normal, like the stitch lift
         bm.to_mesh(me)
         bm.free()
-        for uvl in list(me.uv_layers):
-            if uvl.name != uv_name:
-                me.uv_layers.remove(uvl)
+        # Removing a UV map invalidates the other layer handles.
+        for name in me.uv_layers.keys():
+            if name != uv_name:
+                me.uv_layers.remove(me.uv_layers[name])
         uvl = me.uv_layers[uv_name]
         me.uv_layers.active = uvl
         uvl.active_render = True
@@ -485,7 +493,7 @@ class BakeSession:
                     cage_extrusion=rib.lift * 2.5, max_ray_distance=rib.lift * 5.0,
                     margin=0, use_clear=True, target='IMAGE_TEXTURES', uv_layer=uv_name)
 
-    def finish(self):
+    def finish(self, taken=()):
         """Read the baked image, add the UV margin, write the PNG."""
         t = self._tmp
         res = self.res
@@ -507,7 +515,7 @@ class BakeSession:
         add_margin(gray, self.tri_uv[of_group] - tile,
                    self.tri_uv[of_group & in_band[self.tri_poly]] - tile, res, self.margin)
         path = output_path(self.obj, mat_name, tile, self.folder, kind)
-        taken = {p.casefold() for p in self.written}
+        taken = {p.casefold() for p in self.written + list(taken)}
         if path.casefold() in taken:     # e.g. "Red/Blue" and "Red_Blue"
             path = path[:-4] + f"_{zlib.crc32(mat_name.encode()) % 10000:04d}.png"
         stem, k = path[:-4], 2
@@ -708,14 +716,14 @@ def unique_names(names, stem="line"):
     return out
 
 
-def bake_masks(session):
+def bake_masks(session, taken=()):
     """Run a BakeSession now (blocking). Returns the written file paths."""
     try:
         session.begin()
         for i in range(len(session.groups)):
             kwargs = session.prepare(i)
             bpy.ops.object.bake(**kwargs)
-            session.finish()
+            session.finish(taken)
     finally:
         session.end()
     return session.written

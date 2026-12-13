@@ -218,6 +218,8 @@ def _inner_sdf(topo, field, cls, b, res, tile, texel):
         # not across a UV seam
         d3 = np.linalg.norm(P[j] - P[i], axis=1) / np.maximum(texel[T[i]], 1e-12)
         keep = np.linalg.norm(d, axis=1) <= 4.0 * d3 + 3.0
+        if not keep.any():
+            continue
         segs_a.append(px[i][keep])
         segs_b.append(px[j][keep])
         segs_fa.append(f[i][keep])
@@ -251,7 +253,9 @@ def _inner_sdf(topo, field, cls, b, res, tile, texel):
     keys, dists, vals = np.concatenate(keys), np.concatenate(dists), np.concatenate(vals)
     order = np.lexsort((dists, keys))                # per pixel, the nearest segment first
     keys, vals = keys[order], vals[order]
-    first = np.r_[True, keys[1:] != keys[:-1]]
+    # The smoothed curve can lie entirely on another UDIM tile.
+    first = np.ones(len(keys), bool)
+    first[1:] = keys[1:] != keys[:-1]
     return keys[first], vals[first], dev
 
 

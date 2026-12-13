@@ -105,11 +105,12 @@ def _preview_key(ob, scene=None):
     object's scale (sizes are real)."""
     me = ob.data
     sc = ob.matrix_world.to_scale()
+    uv = core.pick_uv(me, ob.stitch_gen.uv_map)
     attrs = me.attributes
     marks = tuple(attrs[n].as_pointer() for n in
                   (core.PATH_ATTR, core.CORNER_ATTR, *core.line_attr_names(me)) if n in attrs)
     return (_params_sig(_params(ob.stitch_gen, scene or bpy.context.scene)), me.as_pointer(),
-            marks, me.is_editmode, tuple(round(x, 6) for x in sc))
+            marks, me.is_editmode, uv.name if uv else "", tuple(round(x, 6) for x in sc))
 
 
 def _shown_layers(ob):

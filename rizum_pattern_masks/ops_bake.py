@@ -9,7 +9,7 @@ import bpy
 from . import bake, core, layers
 from .i18n import rpt
 from .layers import (
-    _edge_set, _grid_items, _grid_layers, _line_items, _line_layers, _source_object, _stitch_items,
+    _edge_spec, _grid_items, _grid_layers, _line_items, _line_layers, _source_object, _stitch_items,
     _stitches_on,
 )
 from .rebuild import regenerate
@@ -20,9 +20,12 @@ MATERIAL = "StitchGen_Mask"           # the stitch shader the bake renders
 # -- the stitch shader (bake) -----------------------------------------------------
 
 def _mask_material():
-    mat = bpy.data.materials.get(MATERIAL)
-    if mat is not None:
-        return mat
+    # A user's material can have the same name as the bake shader.
+    for mat in bpy.data.materials:
+        if mat.name.startswith(MATERIAL) and mat.node_tree is not None:
+            attrs = {n.attribute_name for n in mat.node_tree.nodes if n.type == 'ATTRIBUTE'}
+            if {'stitch_uv', 'stitch_dims', 'stitch_aa'} <= attrs:
+                return mat
     mat = bpy.data.materials.new(MATERIAL)
     if hasattr(mat, "use_nodes") and not mat.use_nodes:
         mat.use_nodes = True
@@ -102,13 +105,21 @@ def _mask_material():
 def _bake_count(ob):
     """Layers the bake will write: the shown ones that have something to bake."""
     s = ob.stitch_gen
-    attrs = ob.data.attributes
+    entry = core._cache.get(ob.name_full)
+
+    def marked(layer):
+        spec = _edge_spec(s, layer)
+        # Cleared layers keep their attribute. Use the last build when available.
+        if entry is not None and spec in entry["line_chains"]:
+            return bool(entry["line_chains"][spec])
+        return any(a in ob.data.attributes for a in core.spec_attrs(spec))
+
     n = sum(1 for l in _stitch_items(s) if l.enabled and l.dash_count > 0)
     for l in _line_items(s):
-        if l.enabled and l.width > 0 and any(a in attrs for a in _edge_set(s, l)):
+        if l.enabled and l.width > 0 and marked(l):
             n += 1
     for l in _grid_items(s):
-        if l.enabled and l.grid_cell > 0 and any(a in attrs for a in _edge_set(s, l)):
+        if l.enabled and l.grid_cell > 0 and marked(l):
             n += 1
     return n
 
@@ -189,8 +200,6 @@ class STITCHGEN_OT_bake(bpy.types.Operator):
             if gb.groups:
                 texel.append(gb)
         lines = bake.Chain(texel) if texel else None
-        if session is None and lines is None:
-            raise RuntimeError(rpt("No stitches to bake"))
         return session, lines
 
     def _error(self, ob, msg):
@@ -212,7 +221,7 @@ class STITCHGEN_OT_bake(bpy.types.Operator):
                 try:
                     session, lines = self._jobs(context, ob, data)
                     if session is not None:
-                        paths += bake.bake_masks(session)
+                        paths += bake.bake_masks(session, paths)
                     if lines is not None:
                         for i in range(len(lines.groups)):
                             paths += lines.step(i, paths)
@@ -222,6 +231,9 @@ class STITCHGEN_OT_bake(bpy.types.Operator):
                     return {'CANCELLED'}
         finally:
             layers._baking["name"] = None
+        if not paths:
+            self.report({'ERROR'}, rpt("No stitches to bake"))
+            return {'CANCELLED'}
         self.report({'INFO'}, rpt("Saved {}").format(", ".join(paths)))
         return {'FINISHED'}
 
@@ -236,6 +248,8 @@ class STITCHGEN_OT_bake(bpy.types.Operator):
         self._session = self._lines = None
         self._written = []
         self._window = context.window
+        self._scene = context.scene
+        self._view_layer = context.view_layer
         handlers = bpy.app.handlers
         handlers.object_bake_complete.append(_on_bake_complete)
         handlers.object_bake_cancel.append(_on_bake_cancel)
@@ -320,14 +334,21 @@ class STITCHGEN_OT_bake(bpy.types.Operator):
         return True
 
     def modal(self, context, event):
+        if event.type == 'ESC' and event.value == 'PRESS' and _bake_flag["state"] == "lines":
+            _bake_flag["state"] = "cancel"
         if event.type != 'TIMER':
             return {'PASS_THROUGH'}
         state = _bake_flag["state"]
         if state in ("done", "lines"):
+            # Wait for Cycles to release the bake data before stopping.
+            if (context.scene != self._scene or context.view_layer != self._view_layer
+                    or _object_by_uid(self._queue[self._k]) is None):
+                self.report({'WARNING'}, rpt("Baking stopped"))
+                return self._end(context, ok=False)
             a, b = self._steps()
             try:
                 if state == "done":
-                    self._written.append(self._session.finish())
+                    self._written.append(self._session.finish(self._written))
                 else:
                     self._written += self._lines.step(self._i - a, self._written)
             except Exception as e:

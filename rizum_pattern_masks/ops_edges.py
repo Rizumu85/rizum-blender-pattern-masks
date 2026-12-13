@@ -154,7 +154,7 @@ class _EditPathBase:
             self.report({'ERROR'}, rpt('The mesh already has an attribute "{}" of another '
                                        'type; rename it first').format(name))
             return False
-        lay = self._layer(bm, name)
+        lay = self._layer(bm, name, create=not isinstance(self, STITCHGEN_OT_path_select))
         self.apply(ob, bm, lay)
         bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
         if adds and item is not None:
@@ -185,7 +185,7 @@ def _on_path_verts(bm):
     """Vertices on the stitch edges or the line art edges."""
     out = set()
     names = [core.PATH_ATTR] + [n for n in bm.edges.layers.int.keys()
-                                if n == core.LINE_ATTR or n.startswith(core.LINE_ATTR + "_")]
+                                if core.is_line_attr(n)]
     for name in names:
         lay = bm.edges.layers.int.get(name)
         if lay is not None:
@@ -241,7 +241,7 @@ class STITCHGEN_OT_path_select(_EditPathBase, bpy.types.Operator):
         bm.edges.index_update()
         s = ob.stitch_gen
         spec = (_edge_spec(s, s.lines[s.line_index]) if 0 <= s.line_index < len(s.lines)
-                else (lay.name, None))
+                else (core.PATH_ATTR, None))
         mine = _bm_spec_edges(bm, spec)
         for e in bm.edges:
             if e.index in mine:

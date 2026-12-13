@@ -41,7 +41,8 @@ def _drop_old_previews():
                 mats.update(m.name_full for m in o.data.materials if m is not None)
             bpy.data.objects.remove(o)
     col = bpy.data.collections.get(OLD_COLLECTION)
-    if col is not None and col.library is None and not col.all_objects and not col.children:
+    if (olds and col is not None and col.library is None
+            and not col.all_objects and not col.children):
         bpy.data.collections.remove(col)
     # only the previews' own data, once nothing else uses it
     for coll, names in ((bpy.data.meshes, meshes), (bpy.data.materials, mats)):
@@ -54,6 +55,7 @@ def _drop_old_previews():
 @bpy.app.handlers.persistent
 def _on_load(_dummy):
     layers._baking["name"] = None
+    core.drop_cache()
     preview.forget()
     preview.rescan()
     overlay.invalidate()
