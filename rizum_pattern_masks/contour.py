@@ -161,11 +161,128 @@ class _Charts:
                          np.stack([-J[:, 1, 0], J[:, 0, 0]], 1)], 1) / safe[:, None, None]
         self.Minv = np.where(good[:, None, None], Minv, 0.0)
         self._trees = {}
+        self._cells = None
+
+    def _bins(self):
+        """A UV grid: per cell (keyed with the island) the faces whose UV box
+        touches it, and separately the faces whose centre lies in it."""
+        if self._cells is not None:
+            return self._cells
+        U = self.Uz
+        F = len(U)
+        lo = np.stack([U.real.min(1), U.imag.min(1)], 1)
+        hi = np.stack([U.real.max(1), U.imag.max(1)], 1)
+        size = (hi - lo).max(1)
+        h = float(np.median(size)) if F else 0.0
+        if not (h > 0 and np.isfinite(lo).all() and np.isfinite(hi).all()):
+            self._cells = False
+            return False
+        pad = 1e-7 * size[:, None] + 1e-12              # the inside test's tolerance
+        org = lo.min(0) - h
+        while True:                                     # in floats: wild UVs must not overflow
+            a = np.floor((lo - pad - org) / h)
+            b = np.floor((hi + pad - org) / h)
+            if (b - a + 1).prod(1).sum() <= 16 * F:     # else a few huge faces: coarser cells
+                break
+            h *= 2.0
+        nx, ny = b[:, 0].max() + 2, b[:, 1].max() + 2
+        if nx * ny * (self.isl.max() + 1.0) > 2.0 ** 52:   # keys would not be exact
+            self._cells = False
+            return False
+        a, b, nx, ny = a.astype(np.int64), b.astype(np.int64), int(nx), int(ny)
+
+        def key(isl, ix, iy):
+            return (isl * ny + iy) * nx + ix
+
+        w, t = b[:, 0] - a[:, 0] + 1, b[:, 1] - a[:, 1] + 1
+        n = w * t
+        f = np.repeat(np.arange(F), n)
+        k = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
+        ix = a[f, 0] + k % w[f]
+        iy = a[f, 1] + k // w[f]
+        fk = key(self.isl[f], ix, iy)
+        o = np.argsort(fk, kind="stable")
+        C = U.mean(1)
+        ck = key(self.isl, np.floor((C.real - org[0]) / h).astype(np.int64),
+                 np.floor((C.imag - org[1]) / h).astype(np.int64))
+        oc = np.argsort(ck, kind="stable")
+        self._cells = (h, org, nx, ny, key, fk[o], f[o], ck[oc], oc, C)
+        return self._cells
 
     def _faces_at(self, Z, ISL):
         """Per UV point (complex) Z on island ISL: the face whose UV triangle
         holds it, or -1. The candidates are the 12 faces with the nearest
-        centres, tried nearest first."""
+        centres, tried nearest first.
+
+        Batched with a UV grid; where the grid cannot prove the answer the
+        nearest-centre search below decides, so the result is the same."""
+        out = np.full(len(Z), -1, np.int64)
+        bins = self._bins()
+        if bins is False or not len(Z):
+            return self._faces_at_kd(Z, ISL)
+        h, org, nx, ny, key, fkeys, ffaces, ckeys, cfaces, C = bins
+        U = self.Uz
+        n = len(Z)
+        fin = np.isfinite(Z)
+        gx = np.floor((np.where(fin, Z.real, 0.0) - org[0]) / h)
+        gy = np.floor((np.where(fin, Z.imag, 0.0) - org[1]) / h)
+        inb = fin & (gx >= 1) & (gy >= 1) & (gx < nx - 1) & (gy < ny - 1)
+        gx = np.where(inb, gx, 0).astype(np.int64)
+        gy = np.where(inb, gy, 0).astype(np.int64)
+        isl = np.asarray(ISL, np.int64)
+
+        def pairs(keys, sorted_keys, items):
+            lo = np.searchsorted(sorted_keys, keys, "left")
+            cnt = np.searchsorted(sorted_keys, keys, "right") - lo
+            p = np.repeat(np.arange(len(keys)), cnt)
+            j = np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt) + np.repeat(lo, cnt)
+            return p, items[j]
+
+        # the faces holding each point (the same test as below)
+        pi, fi = pairs(np.where(inb, key(isl, gx, gy), -1), fkeys, ffaces)
+        tri = U[fi]
+        a = tri[:, 0]
+        v0, v1, v2 = tri[:, 1] - a, tri[:, 2] - a, Z[pi] - a
+        den = (v0.conjugate() * v1).imag
+        ok = np.abs(den) >= 1e-30
+        safe = np.where(ok, den, 1.0)
+        u = (v2.conjugate() * v1).imag / safe
+        v = (v0.conjugate() * v2).imag / safe
+        inside = ok & (u >= -1e-9) & (v >= -1e-9) & (u + v <= 1.0 + 1e-9)
+        pi, fi = pi[inside], fi[inside]
+        d = np.abs(Z[pi] - C[fi])
+        # nearest holding face per point, and the next one
+        o = np.lexsort((d, pi))
+        pi, fi, d = pi[o], fi[o], d[o]
+        head = np.r_[True, pi[1:] != pi[:-1]] if len(pi) else np.zeros(0, bool)
+        best = np.full(n, -1, np.int64)
+        dbest = np.full(n, np.inf)
+        best[pi[head]] = fi[head]
+        dbest[pi[head]] = d[head]
+        second = np.full(n, np.inf)
+        nxt = np.nonzero(head[:-1] & ~head[1:])[0] + 1 if len(pi) > 1 else np.zeros(0, np.int64)
+        second[pi[nxt]] = d[nxt]
+        # margins for the search's single precision
+        tol = 1e-6 * (1.0 + np.abs(Z.real) + np.abs(Z.imag)) + 1e-6 * dbest
+        R = dbest + tol
+        has = best >= 0
+        sure = inb & (~has | ((R <= h) & (second > R)))
+        # the holding face must be among the 12 nearest centres: count the others
+        q = np.nonzero(sure & has)[0]
+        near = np.zeros(n, np.int64)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                p, f = pairs(key(isl[q], gx[q] + dx, gy[q] + dy), ckeys, cfaces)
+                hit = np.abs(Z[q[p]] - C[f]) <= R[q[p]]
+                near += np.bincount(q[p[hit]], minlength=n)
+        sure &= ~has | (near <= 12)                      # the face itself counts once
+        out[sure] = best[sure]
+        rest = np.nonzero(~sure)[0]
+        if len(rest):
+            out[rest] = self._faces_at_kd(Z[rest], isl[rest])
+        return out
+
+    def _faces_at_kd(self, Z, ISL):
         K = 12
         cand = np.full((len(Z), K), -1, np.int64)
         for isl in np.unique(ISL).tolist():
