@@ -7,7 +7,7 @@
       "id": "rizum_pattern_masks",
       "name": "Rizum Pattern Masks",
       "tagline": "Patterns that follow the mesh, baked to UV masks",
-      "version": "0.5.2",
+      "version": "0.5.3",
       "type": "add-on",
       "maintainer": "Rizum",
       "license": [
@@ -27,9 +27,9 @@
         "Paint",
         "UV"
       ],
-      "archive_url": "./rizum_pattern_masks-0.5.2.zip",
-      "archive_size": 275848,
-      "archive_hash": "sha256:df2ab951e0f27edec4aeda2b6ea5b42ea6e84c2363bbcc442aa5eaedab99810e"
+      "archive_url": "./rizum_pattern_masks-0.5.3.zip",
+      "archive_size": 281775,
+      "archive_hash": "sha256:93270db0c08b5e3232f85971b97aab99a04e0d76c1d2198b0f8a4a2fcefff354"
     }
   ]
 }
